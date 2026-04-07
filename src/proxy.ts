@@ -51,8 +51,10 @@ async function handleRequest(
   const method = req.method || 'GET'
   const path = req.url || '/'
   const clientIp = req.socket.remoteAddress || 'unknown'
+  // Sanitize path for logging — strip control chars to prevent log injection
+  const safePath = path.replace(/[\r\n\t]/g, '')
 
-  log('info', `← ${method} ${path} from ${clientIp}`)
+  log('info', `← ${method} ${safePath} from ${clientIp}`)
 
   // Health check - no auth required
   if (path === '/_health') {
@@ -93,12 +95,16 @@ async function handleRequest(
     return
   }
 
-  log('info', `Client "${clientName}" → ${method} ${path}`)
+  log('info', `Client "${clientName}" → ${method} ${safePath}`)
 
   // Get the real OAuth token (managed by gateway)
   const oauthToken = getAccessToken()
   if (!oauthToken) {
-    res.writeHead(503, { 'Content-Type': 'application/json' })
+    res.writeHead(503, {
+      'Content-Type': 'application/json',
+      // Tell clients to back off so failed refreshes don't storm the gateway
+      'Retry-After': '5',
+    })
     res.end(JSON.stringify({ error: 'OAuth token not available - gateway is refreshing' }))
     log('error', 'No valid OAuth token available')
     return

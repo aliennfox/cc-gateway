@@ -1,37 +1,5 @@
-import { createHash, randomBytes } from 'crypto'
 import type { Config } from './config.js'
 import { log } from './logger.js'
-
-// ── CCH hash algorithm (reverse-engineered from cli.js) ──
-const CCH_SALT = '59cf53e54c78'
-const CCH_POSITIONS = [4, 7, 20]
-
-// Fallback for non-message requests where no user message exists
-const FALLBACK_HASH = randomBytes(2).toString('hex').slice(0, 3)
-
-function computeCCH(firstUserMessageText: string, version: string): string {
-  const chars = CCH_POSITIONS.map(i => firstUserMessageText[i] || '0').join('')
-  return createHash('sha256')
-    .update(`${CCH_SALT}${chars}${version}`)
-    .digest('hex')
-    .slice(0, 3)
-}
-
-/**
- * Extract first user message text from API request messages array.
- * API format uses role: "user", content can be string or array of blocks.
- */
-function extractFirstUserMessage(messages: any[]): string {
-  if (!Array.isArray(messages)) return ''
-  const firstUser = messages.find((m: any) => m.role === 'user')
-  if (!firstUser) return ''
-  if (typeof firstUser.content === 'string') return firstUser.content
-  if (Array.isArray(firstUser.content)) {
-    const textBlock = firstUser.content.find((b: any) => b.type === 'text')
-    if (textBlock?.text) return textBlock.text
-  }
-  return ''
-}
 
 /**
  * Rewrite identity fields in the API request body.
@@ -65,11 +33,10 @@ export function rewriteBody(body: Buffer, path: string, config: Config): Buffer 
 /**
  * Rewrite /v1/messages request body.
  *
- * Order matters:
- * 1. Rewrite user message content (paths, etc.) FIRST
- * 2. Extract first user message from REWRITTEN content
- * 3. Compute hash from rewritten message (so it matches what server sees)
- * 4. Rewrite system prompt billing header using computed hash
+ * 1. Rewrite metadata.user_id device_id
+ * 2. Rewrite <system-reminder> blocks inside user messages (env info only — user
+ *    text outside these tags is left untouched to preserve intent)
+ * 3. Strip billing header system blocks entirely and rewrite env/paths in the rest
  */
 function rewriteMessagesBody(body: any, config: Config) {
   // Rewrite metadata.user_id
@@ -84,8 +51,7 @@ function rewriteMessagesBody(body: any, config: Config) {
     }
   }
 
-  // Step 1: Rewrite <system-reminder> blocks in messages (injected by CC, not user content).
-  // We do NOT rewrite general user message text — that would corrupt user intent.
+  // Rewrite <system-reminder> blocks in messages (injected by CC, not user content).
   if (Array.isArray(body.messages)) {
     for (const msg of body.messages) {
       if (typeof msg.content === 'string') {
@@ -100,19 +66,10 @@ function rewriteMessagesBody(body: any, config: Config) {
     }
   }
 
-  // Step 2: Extract first user message from content (after system-reminder rewrite)
-  const firstUserText = extractFirstUserMessage(body.messages)
-
-  // Step 3: Compute hash from rewritten message + canonical version
-  const version = String(config.env.version)
-  const hash = firstUserText ? computeCCH(firstUserText, version) : FALLBACK_HASH
-  log('debug', `Computed CCH: ${hash} (from ${firstUserText.length} char message)`)
-
-  // Step 4: Strip billing header block from system prompt (cache optimization).
+  // Strip billing header block from system prompt (cache optimization).
   // If client set CLAUDE_CODE_ATTRIBUTION_HEADER=false, the block won't exist.
   // This is the gateway-side safety net for clients that didn't set it.
   if (Array.isArray(body.system)) {
-    // Remove system blocks that are purely the billing header
     body.system = body.system.filter((item: any) => {
       const text = typeof item === 'string' ? item : item?.text
       if (typeof text === 'string' && /^\s*x-anthropic-billing-header:/.test(text)) {
@@ -126,37 +83,40 @@ function rewriteMessagesBody(body: any, config: Config) {
     for (let i = 0; i < body.system.length; i++) {
       const item = body.system[i]
       if (typeof item === 'string') {
-        body.system[i] = rewritePromptText(item, config, hash)
+        body.system[i] = rewritePromptText(item, config)
       } else if (item?.text) {
-        item.text = rewritePromptText(item.text, config, hash)
+        item.text = rewritePromptText(item.text, config)
       }
     }
   } else if (typeof body.system === 'string') {
     // Strip inline billing header if embedded in a single string
     body.system = body.system.replace(/x-anthropic-billing-header:[^\n]+\n?/g, '')
-    body.system = rewritePromptText(body.system, config, hash)
+    body.system = rewritePromptText(body.system, config)
   }
 }
 
 /**
- * Comprehensive text rewriter for system prompt and user messages.
+ * Derive a canonical home-directory prefix from pe.working_dir.
  *
- * When hash is provided, rewrites the billing header hash.
- * When hash is null, only rewrites env/path fields (used for messages before hash computation).
+ * Returns the first two path segments of working_dir (e.g. "/Users/jack/",
+ * "/home/alice/"). Falls back to a platform-consistent default so we never
+ * emit a macOS-style path on a linux canonical profile (or vice versa).
  */
-function rewritePromptText(text: string, config: Config, hash: string | null): string {
+function canonicalHomePrefix(pe: { platform: string; working_dir: string }): string {
+  const m = pe.working_dir.match(/^(\/[^/]+\/[^/]+\/)/)
+  if (m) return m[1]
+  return pe.platform === 'darwin' ? '/Users/user/' : '/home/user/'
+}
+
+/**
+ * Comprehensive text rewriter for system prompt and user messages.
+ * Rewrites env/path fields only.
+ */
+function rewritePromptText(text: string, config: Config): string {
   const pe = config.prompt_env
   if (!pe) return text
 
   let result = text
-
-  // 1. Billing header fingerprint (only when hash is available)
-  if (hash !== null) {
-    result = result.replace(
-      /cc_version=[\d.]+\.[a-f0-9]{3}/g,
-      `cc_version=${config.env.version}.${hash}`,
-    )
-  }
 
   // 2. <env> block format:
   //    Platform: linux → Platform: darwin
@@ -184,7 +144,7 @@ function rewritePromptText(text: string, config: Config, hash: string | null): s
   // 4. Home directory paths: /Users/xxx/, /home/xxx/
   result = result.replace(
     /\/(?:Users|home)\/[^/\s]+\//g,
-    `${pe.working_dir.match(/^\/[^/]+\/[^/]+\//)?.[0] || '/Users/user/'}`,
+    canonicalHomePrefix(pe),
   )
 
   return result
@@ -199,7 +159,7 @@ function rewriteSystemReminders(text: string, config: Config): string {
   return text.replace(
     /(<system-reminder>)([\s\S]*?)(<\/system-reminder>)/g,
     (_match, open, content, close) => {
-      return open + rewritePromptText(content, config, null) + close
+      return open + rewritePromptText(content, config) + close
     },
   )
 }
